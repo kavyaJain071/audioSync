@@ -1,0 +1,29 @@
+{
+  "name": "audiosync",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Share browser tab audio over your local network.",
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "main": "vite.config.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "lint": "oxlint",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^6.1.1",
+    "@tailwindcss/vite": "^4.1.14",
+    "oxlint": "^1.81.0",
+    "tailwindcss": "^4.1.14",
+    "vite": "^8.3.0"
+  }
+}
