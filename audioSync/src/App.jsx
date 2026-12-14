@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
 
-const POLL_INTERVAL = 600
-const ICE_GATHERING_TIMEOUT = 4000
+const POLL_INTERVAL = 200
 const RTC_CONFIGURATION = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -37,20 +36,15 @@ function LinkIcon() {
   return <Icon><path d="M10 13a5 5 0 0 0 7.07.07l2-2a5 5 0 0 0-7.07-7.07l-1.15 1.15" /><path d="M14 11a5 5 0 0 0-7.07-.07l-2 2A5 5 0 0 0 7 20l1.15-1.15" /></Icon>
 }
 
-function waitForIceGathering(connection) {
-  if (connection.iceGatheringState === 'complete') return Promise.resolve()
+// Ask the host to send 10 ms Opus packets instead of the default 20 ms.
+function preferShortPackets({ type, sdp }) {
+  return { type, sdp: sdp.replace(/a=rtpmap:\d+ opus\/48000\/2\r\n/, '$&a=ptime:10\r\n') }
+}
 
-  return new Promise((resolve) => {
-    const timeout = window.setTimeout(resolve, ICE_GATHERING_TIMEOUT)
-    const handleStateChange = () => {
-      if (connection.iceGatheringState === 'complete') {
-        window.clearTimeout(timeout)
-        connection.removeEventListener('icegatheringstatechange', handleStateChange)
-        resolve()
-      }
-    }
-    connection.addEventListener('icegatheringstatechange', handleStateChange)
-  })
+// Ask the browser to buffer as little as the network allows before playing.
+function minimizePlayoutDelay(receiver) {
+  if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0
+  if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0
 }
 
 function App() {
@@ -65,8 +59,6 @@ function App() {
   const streamRef = useRef(null)
   const connectionsRef = useRef(new Map())
   const pendingCandidatesRef = useRef(new Map())
-  const timerRef = useRef(null)
-  const pollSignalsRef = useRef(null)
 
   const sendSignal = useCallback(async (target, type, data) => {
     await fetch(`/api/rooms/${roomId}/signal`, {
@@ -100,7 +92,8 @@ function App() {
       }
     }
     if (!isHost) {
-      connection.ontrack = ({ streams }) => {
+      connection.ontrack = ({ receiver, streams }) => {
+        minimizePlayoutDelay(receiver)
         const audio = document.querySelector('#remote-audio')
         if (audio && streams[0]) {
           audio.srcObject = streams[0]
@@ -120,10 +113,9 @@ function App() {
   const handleSignal = useCallback(async (signal) => {
     if (signal.type === 'peer-joined' && mode === 'host') {
       const connection = createConnection(signal.from, true)
-      streamRef.current.getTracks().forEach((track) => connection.addTrack(track, streamRef.current))
+      streamRef.current.getAudioTracks().forEach((track) => connection.addTrack(track, streamRef.current))
       const offer = await connection.createOffer()
       await connection.setLocalDescription(offer)
-      await waitForIceGathering(connection)
       await sendSignal(signal.from, 'offer', connection.localDescription)
       setListenerCount(connectionsRef.current.size)
     }
@@ -133,13 +125,12 @@ function App() {
       await flushCandidates(signal.from, connection)
       const answer = await connection.createAnswer()
       await connection.setLocalDescription(answer)
-      await waitForIceGathering(connection)
       await sendSignal(signal.from, 'answer', connection.localDescription)
     }
     if (signal.type === 'answer') {
       const connection = connectionsRef.current.get(signal.from)
       if (connection) {
-        await connection.setRemoteDescription(signal.data)
+        await connection.setRemoteDescription(preferShortPackets(signal.data))
         await flushCandidates(signal.from, connection)
       }
     }
@@ -170,13 +161,21 @@ function App() {
     }
   }, [handleSignal, peerId, roomId])
 
+  // Chain the polls so a slow one never overlaps the next.
   useEffect(() => {
-    if (roomId && peerId) {
-      pollSignalsRef.current = pollSignals
-      timerRef.current = window.setInterval(() => pollSignalsRef.current?.(), POLL_INTERVAL)
-      return () => window.clearInterval(timerRef.current)
+    if (!roomId || !peerId) return undefined
+    let timer
+    let cancelled = false
+    const poll = async () => {
+      await pollSignals()
+      if (!cancelled) timer = window.setTimeout(poll, POLL_INTERVAL)
     }
-  }, [mode, peerId, pollSignals, roomId])
+    poll()
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [peerId, pollSignals, roomId])
 
   useEffect(() => () => {
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -190,7 +189,8 @@ function App() {
         throw new Error('Tab audio capture is not supported in this browser.')
       }
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        audio: true,
+        // Voice processing adds work to the capture path and degrades music.
+        audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: false },
         video: true,
       })
       stream.getVideoTracks().forEach((track) => track.stop())

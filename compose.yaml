@@ -1,0 +1,28 @@
+# Development setup: signaling server and Vite in one container.
+# Start with `docker compose up`, then open http://localhost:5173 on this computer.
+name: audiosync
+
+services:
+  app:
+    image: node:22-alpine
+    init: true
+    working_dir: /app
+    ports:
+      - "5173:5173"
+    environment:
+      # File change events do not cross the Windows bind mount.
+      CHOKIDAR_USEPOLLING: "true"
+    volumes:
+      - .:/app
+      - frontend_modules:/app/audioSync/node_modules
+      - backend_modules:/app/backend/node_modules
+    command:
+      - sh
+      - -c
+      - |
+        (cd backend && npm ci && exec npm run dev) &
+        cd audioSync && npm ci && exec npm run dev -- --host
+
+volumes:
+  frontend_modules:
+  backend_modules:
