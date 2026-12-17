@@ -2,6 +2,11 @@
 
 const MAX_AUTO_DELAY = 1000
 const MAX_TARGET_DELAY = 4000 // the largest jitterBufferTarget browsers accept
+const MAX_CORRECTION = 200
+const SMALL_CHANGE = 10 // ms; smaller differences are measurement noise
+const SETTLE_SAMPLES = 3 // the buffer moves gradually after a change
+
+const clamp = (value, low, high) => Math.min(Math.max(value, low), high)
 
 // Ask the sender for 10 ms Opus packets instead of the default 20 ms.
 export function preferShortPackets({ type, sdp }) {
@@ -16,44 +21,74 @@ function roundTripTime(stats) {
   return seconds
 }
 
-// One-way network delay of a connection, in ms.
-export async function networkDelay(connection) {
-  return (roundTripTime(await connection.getStats()) / 2) * 1000
-}
-
-// Returns a function giving the network plus jitter-buffer delay of received
-// audio, in ms, averaged since the previous call. Null until there is data.
-export function createDelayMeter(connection) {
-  let previous = null
-  return async () => {
-    const stats = await connection.getStats()
-    let audio = null
-    stats.forEach((report) => {
-      if (report.type === 'inbound-rtp' && report.kind === 'audio') audio = report
-    })
-    const last = previous
-    previous = audio
-    if (!audio || !last) return null
-    const samples = audio.jitterBufferEmittedCount - last.jitterBufferEmittedCount
-    if (samples <= 0) return null
-    const buffered = (audio.jitterBufferDelay - last.jitterBufferDelay) / samples
-    return (buffered + roundTripTime(stats) / 2) * 1000
-  }
-}
-
-// The speaker delay the browser reports. Zero where it is not supported.
-export function outputDelay(audioContext) {
+// The speaker delay the audio context reports. Zero where it is not supported.
+function contextDelay(audioContext) {
   return (audioContext?.outputLatency || 0) * 1000
 }
 
-// The jitter-buffer target that makes the host play when the listeners do.
-export function hostTargetDelay(listenerDelays, ownDelay, trim) {
-  let auto = 0
-  if (listenerDelays.length) {
-    const sorted = [...listenerDelays].sort((a, b) => a - b)
-    const middle = Math.floor(sorted.length / 2)
-    const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
-    auto = Math.min(Math.max(median - ownDelay, 0), MAX_AUTO_DELAY)
+// Returns a function measuring how late received audio is heard, in ms, averaged
+// since the previous call: `buffered` in the jitter buffer, `path` in the network
+// and the audio device, `total` both. Null until there is data.
+export function createDelayMeter(connection, audioContext) {
+  let previous = {}
+  return async () => {
+    const stats = await connection.getStats()
+    let audio = null
+    let playout = null
+    stats.forEach((report) => {
+      if (report.type === 'inbound-rtp' && report.kind === 'audio') audio = report
+      if (report.type === 'media-playout') playout = report
+    })
+    const last = previous
+    previous = { audio, playout }
+    if (!audio || !last.audio) return null
+    const samples = audio.jitterBufferEmittedCount - last.audio.jitterBufferEmittedCount
+    if (samples <= 0) return null
+    const buffered = ((audio.jitterBufferDelay - last.audio.jitterBufferDelay) / samples) * 1000
+    // Chromium measures the real playout delay; elsewhere use the estimate.
+    const played = playout && last.playout ? playout.totalSamplesCount - last.playout.totalSamplesCount : 0
+    const device = played > 0
+      ? ((playout.totalPlayoutDelay - last.playout.totalPlayoutDelay) / played) * 1000
+      : contextDelay(audioContext)
+    const path = (roundTripTime(stats) / 2) * 1000 + device
+    return { buffered, path, total: buffered + path }
   }
-  return Math.round(Math.min(Math.max(auto + trim, 0), MAX_TARGET_DELAY))
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b)
+  const middle = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2
+}
+
+// Chooses the host's jitter-buffer target so it plays when the listeners do, and
+// keeps correcting it by what the browser actually does with each target.
+export function createHostController() {
+  let auto = 0
+  let correction = 0
+  let target = 0
+  let lastTrim = null
+  let settled = 0
+  return (listenerDelays, own, trim) => {
+    let wanted = auto
+    if (!listenerDelays.length) {
+      wanted = 0
+      correction = 0
+    } else if (own) {
+      const shortfall = target - own.buffered
+      if (target > 0 && settled >= SETTLE_SAMPLES && Math.abs(shortfall) >= SMALL_CHANGE) {
+        correction = clamp(correction + shortfall * 0.3, -MAX_CORRECTION, MAX_CORRECTION)
+      }
+      wanted = clamp(median(listenerDelays) - own.path + correction, 0, MAX_AUTO_DELAY)
+    }
+    settled += 1
+    // A slider step is always applied; the measurement has to move further.
+    if (Math.abs(wanted - auto) >= SMALL_CHANGE || trim !== lastTrim) {
+      auto = wanted
+      lastTrim = trim
+      settled = 0
+    }
+    target = Math.round(clamp(auto + trim, 0, MAX_TARGET_DELAY))
+    return target
+  }
 }

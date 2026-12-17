@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
 import CroppedVideo from './CroppedVideo.jsx'
+import Icon from './Icon.jsx'
 import { createMonitor } from './monitor.js'
-import { createDelayMeter, hostTargetDelay, outputDelay, preferShortPackets } from './sync.js'
+import { createDelayMeter, createHostController, preferShortPackets } from './sync.js'
 
 const POLL_INTERVAL = 200
 const SYNC_INTERVAL = 1000
@@ -13,25 +14,6 @@ const RTC_CONFIGURATION = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
   ],
-}
-
-function Icon({ children, size = 18, strokeWidth = 1.8 }) {
-  return (
-    <svg
-      aria-hidden="true"
-      fill="none"
-      height={size}
-      viewBox="0 0 24 24"
-      width={size}
-      xmlns="http://www.w3.org/2000/svg"
-      stroke="currentColor"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      strokeWidth={strokeWidth}
-    >
-      {children}
-    </svg>
-  )
 }
 
 function SpeakerIcon() {
@@ -66,6 +48,7 @@ function App() {
   const [trim, setTrim] = useState(() => Number(window.localStorage.getItem(TRIM_KEY)) || 0)
   const [addedDelay, setAddedDelay] = useState(0)
   const monitorRef = useRef(null)
+  const controllerRef = useRef(null)
   const reportsRef = useRef(new Map())
   const audioContextRef = useRef(null)
 
@@ -110,14 +93,14 @@ function App() {
     }
     if (!isHost) {
       connection.ondatachannel = ({ channel }) => {
-        const measure = createDelayMeter(connection)
+        const measure = createDelayMeter(connection, audioContextRef.current)
         const timer = window.setInterval(async () => {
           if (connection.connectionState === 'closed') {
             window.clearInterval(timer)
             return
           }
           const delay = await measure()
-          if (delay !== null && channel.readyState === 'open') channel.send(String(delay + outputDelay(audioContextRef.current)))
+          if (delay && channel.readyState === 'open') channel.send(String(delay.total))
         }, SYNC_INTERVAL)
       }
       connection.ontrack = ({ receiver, streams }) => {
@@ -212,8 +195,8 @@ function App() {
       const monitor = monitorRef.current
       if (!monitor) return
       const delays = [...reportsRef.current.values()].filter((report) => Date.now() - report.at < REPORT_LIFETIME).map((report) => report.delay)
-      const own = (await monitor.networkDelay()) + outputDelay(audioContextRef.current)
-      if (monitorRef.current === monitor) setAddedDelay(monitor.setTargetDelay(hostTargetDelay(delays, own, trim)))
+      const own = await monitor.measureDelay()
+      if (monitorRef.current === monitor) setAddedDelay(monitor.setTargetDelay(controllerRef.current(delays, own, trim)))
     }
     apply()
     const timer = window.setInterval(apply, SYNC_INTERVAL)
@@ -262,7 +245,8 @@ function App() {
         }
         videoTrack.addEventListener('ended', reset)
         audioContextRef.current ??= new AudioContext()
-        monitorRef.current = await createMonitor(stream)
+        controllerRef.current = createHostController()
+        monitorRef.current = await createMonitor(stream, audioContextRef.current)
         setMonitorStream(monitorRef.current.stream)
       } else {
         stream.getVideoTracks().forEach((track) => track.stop())
@@ -409,7 +393,7 @@ function App() {
                     <CroppedVideo stream={monitorStream} />
                     <label className="mt-4 block text-left text-xs text-slate-500">
                       Fine-tune my delay: {trim > 0 ? '+' : ''}{trim} ms (added now: {addedDelay} ms)
-                      <input className="mt-1 w-full accent-indigo-600" max="500" min="-200" onChange={(event) => changeTrim(Number(event.target.value))} step="10" type="range" value={trim} />
+                      <input className="mt-1 w-full accent-indigo-600" max="500" min="-200" onChange={(event) => changeTrim(Number(event.target.value))} step="5" type="range" value={trim} />
                     </label>
                     <p className="mt-1 text-left text-xs text-slate-400">Play and pause in the shared tab, and keep that tab open.</p>
                     {warning && <p className="mt-2 text-left text-xs text-amber-600">{warning}</p>}

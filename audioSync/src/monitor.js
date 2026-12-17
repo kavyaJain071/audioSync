@@ -1,11 +1,11 @@
 // The host's own player: the captured tab is sent through a WebRTC connection
 // inside this page, so it is encoded and buffered like a listener's copy and can
 // be delayed with the same control.
-import { networkDelay, preferShortPackets } from './sync.js'
+import { createDelayMeter, preferShortPackets } from './sync.js'
 
 const VIDEO_BITRATE = 8_000_000
 
-export async function createMonitor(capture) {
+export async function createMonitor(capture, audioContext) {
   const sender = new RTCPeerConnection()
   const receiver = new RTCPeerConnection()
   const close = () => {
@@ -50,20 +50,16 @@ export async function createMonitor(capture) {
     throw monitorError
   }
 
-  let target = null
   return {
     stream: playback,
     close,
-    networkDelay: () => networkDelay(receiver),
+    measureDelay: createDelayMeter(receiver, audioContext),
     // Audio and video get the same target so they stay lip-synced.
     setTargetDelay(milliseconds) {
-      // Ignore tiny changes; each one makes the browser stretch the audio.
-      if (target !== null && Math.abs(milliseconds - target) < 10) return target
-      target = milliseconds
       receiver.getReceivers().forEach((item) => {
-        if ('jitterBufferTarget' in item) item.jitterBufferTarget = target
+        if ('jitterBufferTarget' in item) item.jitterBufferTarget = milliseconds
       })
-      return target
+      return milliseconds
     },
   }
 }
