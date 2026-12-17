@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import './App.css'
+import CroppedVideo from './CroppedVideo.jsx'
+import { createMonitor } from './monitor.js'
+import { createDelayMeter, hostTargetDelay, outputDelay, preferShortPackets } from './sync.js'
 
 const POLL_INTERVAL = 200
+const SYNC_INTERVAL = 1000
+const REPORT_LIFETIME = 3000
+const TRIM_KEY = 'audiosync.trim'
 const RTC_CONFIGURATION = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -36,11 +42,6 @@ function LinkIcon() {
   return <Icon><path d="M10 13a5 5 0 0 0 7.07.07l2-2a5 5 0 0 0-7.07-7.07l-1.15 1.15" /><path d="M14 11a5 5 0 0 0-7.07-.07l-2 2A5 5 0 0 0 7 20l1.15-1.15" /></Icon>
 }
 
-// Ask the host to send 10 ms Opus packets instead of the default 20 ms.
-function preferShortPackets({ type, sdp }) {
-  return { type, sdp: sdp.replace(/a=rtpmap:\d+ opus\/48000\/2\r\n/, '$&a=ptime:10\r\n') }
-}
-
 // Ask the browser to buffer as little as the network allows before playing.
 function minimizePlayoutDelay(receiver) {
   if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0
@@ -59,6 +60,14 @@ function App() {
   const streamRef = useRef(null)
   const connectionsRef = useRef(new Map())
   const pendingCandidatesRef = useRef(new Map())
+  const [syncedPlayback, setSyncedPlayback] = useState(false)
+  const [monitorStream, setMonitorStream] = useState(null)
+  const [warning, setWarning] = useState('')
+  const [trim, setTrim] = useState(() => Number(window.localStorage.getItem(TRIM_KEY)) || 0)
+  const [addedDelay, setAddedDelay] = useState(0)
+  const monitorRef = useRef(null)
+  const reportsRef = useRef(new Map())
+  const audioContextRef = useRef(null)
 
   const sendSignal = useCallback(async (target, type, data) => {
     await fetch(`/api/rooms/${roomId}/signal`, {
@@ -88,10 +97,29 @@ function App() {
       }
       if (['failed', 'disconnected', 'closed'].includes(connection.connectionState)) {
         connectionsRef.current.delete(remotePeerId)
+        reportsRef.current.delete(remotePeerId)
         setListenerCount(connectionsRef.current.size)
       }
     }
+    // With synced playback on, listeners report their delay over this channel.
+    if (isHost && monitorRef.current) {
+      connection.createDataChannel('sync').onmessage = ({ data }) => {
+        const delay = Number(data)
+        if (Number.isFinite(delay)) reportsRef.current.set(remotePeerId, { delay, at: Date.now() })
+      }
+    }
     if (!isHost) {
+      connection.ondatachannel = ({ channel }) => {
+        const measure = createDelayMeter(connection)
+        const timer = window.setInterval(async () => {
+          if (connection.connectionState === 'closed') {
+            window.clearInterval(timer)
+            return
+          }
+          const delay = await measure()
+          if (delay !== null && channel.readyState === 'open') channel.send(String(delay + outputDelay(audioContextRef.current)))
+        }, SYNC_INTERVAL)
+      }
       connection.ontrack = ({ receiver, streams }) => {
         minimizePlayoutDelay(receiver)
         const audio = document.querySelector('#remote-audio')
@@ -177,24 +205,68 @@ function App() {
     }
   }, [peerId, pollSignals, roomId])
 
-  useEffect(() => () => {
+  // Delay the host's own player to match what the listeners report.
+  useEffect(() => {
+    if (!monitorStream) return undefined
+    const apply = async () => {
+      const monitor = monitorRef.current
+      if (!monitor) return
+      const delays = [...reportsRef.current.values()].filter((report) => Date.now() - report.at < REPORT_LIFETIME).map((report) => report.delay)
+      const own = (await monitor.networkDelay()) + outputDelay(audioContextRef.current)
+      if (monitorRef.current === monitor) setAddedDelay(monitor.setTargetDelay(hostTargetDelay(delays, own, trim)))
+    }
+    apply()
+    const timer = window.setInterval(apply, SYNC_INTERVAL)
+    return () => window.clearInterval(timer)
+  }, [monitorStream, trim])
+
+  const releaseMedia = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop())
+    streamRef.current = null
+    monitorRef.current?.close()
+    monitorRef.current = null
     connectionsRef.current.forEach((connection) => connection.close())
+    connectionsRef.current.clear()
+    pendingCandidatesRef.current.clear()
+    reportsRef.current.clear()
   }, [])
 
+  useEffect(() => releaseMedia, [releaseMedia])
+
+  const changeTrim = (value) => {
+    setTrim(value)
+    window.localStorage.setItem(TRIM_KEY, String(value))
+  }
+
   const startHosting = async () => {
-    setError('')
+    reset()
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) {
         throw new Error('Tab audio capture is not supported in this browser.')
       }
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        // Voice processing adds work to the capture path and degrades music.
-        audio: { autoGainControl: false, echoCancellation: false, noiseSuppression: false },
-        video: true,
-      })
-      stream.getVideoTracks().forEach((track) => track.stop())
+      // Voice processing adds work to the capture path and degrades music.
+      const audio = { autoGainControl: false, echoCancellation: false, noiseSuppression: false }
+      // Synced playback silences the shared tab, which this page then plays itself.
+      const stream = await navigator.mediaDevices.getDisplayMedia(syncedPlayback
+        ? { audio: { ...audio, suppressLocalAudioPlayback: true }, video: true, selfBrowserSurface: 'exclude' }
+        : { audio, video: true })
       streamRef.current = stream
+      if (syncedPlayback) {
+        const [videoTrack] = stream.getVideoTracks()
+        const [audioTrack] = stream.getAudioTracks()
+        if (videoTrack.getSettings().displaySurface !== 'browser' || !audioTrack) {
+          throw new Error('Synced playback needs a browser tab with "Share tab audio" ticked.')
+        }
+        if (!audioTrack.getSettings().suppressLocalAudioPlayback) {
+          setWarning('This browser did not silence the shared tab, so you will hear it twice. Use Chrome or Edge, or mute the tab.')
+        }
+        videoTrack.addEventListener('ended', reset)
+        audioContextRef.current ??= new AudioContext()
+        monitorRef.current = await createMonitor(stream)
+        setMonitorStream(monitorRef.current.stream)
+      } else {
+        stream.getVideoTracks().forEach((track) => track.stop())
+      }
       const response = await fetch('/api/rooms', {
         body: JSON.stringify({}),
         headers: { 'Content-Type': 'application/json' },
@@ -206,7 +278,8 @@ function App() {
       setPeerId(room.peerId)
       setStatus('waiting')
     } catch (startError) {
-      streamRef.current?.getTracks().forEach((track) => track.stop())
+      releaseMedia()
+      setMonitorStream(null)
       setError(startError.message)
       setStatus('error')
     }
@@ -220,6 +293,8 @@ function App() {
       setError('Enter the six-character room code.')
       return
     }
+    // Created on the click so the browser lets it run; used to read speaker delay.
+    audioContextRef.current ??= new AudioContext()
     try {
       const response = await fetch(`/api/rooms/${normalizedCode}/join`, {
         body: JSON.stringify({}),
@@ -244,17 +319,19 @@ function App() {
   }
 
   const reset = () => {
-    streamRef.current?.getTracks().forEach((track) => track.stop())
-    connectionsRef.current.forEach((connection) => connection.close())
-    connectionsRef.current.clear()
+    releaseMedia()
+    setMonitorStream(null)
     setRoomId('')
     setPeerId('')
     setListenerCount(0)
     setStatus('idle')
     setError('')
+    setWarning('')
+    setAddedDelay(0)
   }
 
-  const isActive = ['waiting', 'connecting', 'live'].includes(status)
+  // Keep the player on screen if one listener's connection fails.
+  const isActive = ['waiting', 'connecting', 'live'].includes(status) || Boolean(monitorStream)
 
   return (
     <main className="min-h-screen bg-[#f6f7f9] px-5 py-6 text-slate-950 sm:px-8 sm:py-10">
@@ -285,7 +362,7 @@ function App() {
             No upload, no account, no noticeable delay.
           </p>
 
-          <div className="mt-12 w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-2 shadow-[0_20px_60px_-30px_rgba(15,23,42,0.25)]">
+          <div className={`mt-12 w-full ${monitorStream ? 'max-w-3xl' : 'max-w-lg'} rounded-2xl border border-slate-200 bg-white p-2 shadow-[0_20px_60px_-30px_rgba(15,23,42,0.25)]`}>
             {!isActive ? (
               <>
                 <div className="flex rounded-xl bg-slate-100 p-1">
@@ -295,6 +372,10 @@ function App() {
                 {mode === 'host' ? (
                   <div className="p-6">
                     <p className="text-sm leading-6 text-slate-500">Choose a browser tab and tick <strong className="font-semibold text-slate-700">Share tab audio</strong> when prompted.</p>
+                    <label className="mt-4 flex items-start gap-2 text-left text-sm leading-6 text-slate-600">
+                      <input checked={syncedPlayback} className="mt-1 accent-indigo-600" onChange={(event) => setSyncedPlayback(event.target.checked)} type="checkbox" />
+                      <span>Play on this computer through audiosync<span className="block text-xs text-slate-400">Keeps this computer in sync with listeners. Chrome or Edge, browser tabs only.</span></span>
+                    </label>
                     <button className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 active:scale-[.99]" onClick={startHosting} type="button">
                       <SpeakerIcon /> Start sharing
                     </button>
@@ -322,6 +403,17 @@ function App() {
                   <span className="flex items-center gap-2 text-slate-500"><span className={`h-2 w-2 rounded-full ${status === 'live' ? 'bg-emerald-500' : 'animate-pulse bg-amber-400'}`} />{status === 'live' ? 'Audio is live' : mode === 'host' ? 'Waiting for listeners' : 'Connecting to host'}</span>
                   {mode === 'host' && <span className="text-slate-400">{listenerCount} listener{listenerCount === 1 ? '' : 's'}</span>}
                 </div>
+                {monitorStream && (
+                  <div className="mt-5">
+                    <CroppedVideo stream={monitorStream} />
+                    <label className="mt-4 block text-left text-xs text-slate-500">
+                      Fine-tune my delay: {trim > 0 ? '+' : ''}{trim} ms (added now: {addedDelay} ms)
+                      <input className="mt-1 w-full accent-indigo-600" max="500" min="-200" onChange={(event) => changeTrim(Number(event.target.value))} step="10" type="range" value={trim} />
+                    </label>
+                    <p className="mt-1 text-left text-xs text-slate-400">Play and pause in the shared tab, and keep that tab open.</p>
+                    {warning && <p className="mt-2 text-left text-xs text-amber-600">{warning}</p>}
+                  </div>
+                )}
                 {mode === 'listener' && <audio className="mt-5 w-full" controls id="remote-audio" />}
                 <button className="mt-6 text-xs font-medium text-slate-400 underline decoration-slate-300 underline-offset-4 hover:text-slate-600" onClick={reset} type="button">Leave room</button>
               </div>
