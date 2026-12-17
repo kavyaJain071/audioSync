@@ -1,8 +1,6 @@
-# CLAUDE.md
+# Engineering guidelines
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
-It is also the engineering guidelines for human contributors. It says how to work in the project; it is not a specification or a list of features to build. What to build is decided by the maintainer, task by task.
+For human contributors and AI coding agents working in this repository. It says how to work in the project; it is not a specification or a list of features to build. What to build is decided by the maintainer, task by task.
 
 ## Project overview and objectives
 
@@ -35,7 +33,8 @@ audioSync/src/
   App.jsx                UI and connection logic for host and listener
   sync.js                packet size, delay measurement, host delay target
   monitor.js             host's local player (loopback WebRTC connection)
-  CroppedVideo.jsx       host's video view with cropping
+  CroppedVideo.jsx       host's video view with cropping and controls
+  Icon.jsx               shared SVG icon wrapper
 ```
 
 The frontend folder has the same name as the repository root. The two npm packages are independent; there is no root `package.json`.
@@ -52,7 +51,7 @@ The frontend calls relative `/api` URLs, which Vite proxies to port 3001. The ba
 
 The host holds one `RTCPeerConnection` per listener, so its upload and encoding load grow with the listener count. Listeners receive audio only.
 
-**Synced playback (optional, off by default, Chrome or Edge, tabs only).** The shared tab is silenced with `suppressLocalAudioPlayback`, and its audio and video go through a loopback connection in the host page. Listeners report their delay over a `sync` data channel; the host sets `jitterBufferTarget` on its own loopback to match the median, plus a manual trim. Listeners' settings are never raised by this. The crop is display-only scaling in CSS.
+**Synced playback (optional, off by default, Chrome or Edge, tabs only).** The shared tab is silenced with `suppressLocalAudioPlayback`, and its audio and video go through a loopback connection in the host page. Listeners report their delay (jitter buffer, network, playout) over a `sync` data channel. The host sets `jitterBufferTarget` on its own loopback to match the median, corrects it by what its own buffer actually reaches, and adds a manual trim. Playout delay comes from Chromium's `media-playout` statistics, falling back to `AudioContext.outputLatency`. Listeners' settings are never raised by this. The crop is display-only scaling in CSS.
 
 ### Latency
 
