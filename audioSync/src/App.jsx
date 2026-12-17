@@ -372,6 +372,7 @@ function App() {
                 {mode === 'host' ? (
                   <div className="p-6">
                     <p className="text-sm leading-6 text-slate-500">Choose a browser tab and tick <strong className="font-semibold text-slate-700">Share tab audio</strong> when prompted.</p>
+                    {!syncedPlayback && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-left text-xs leading-5 text-amber-700">Sharing your entire screen? Plug in wired headphones on this computer <strong className="font-semibold">before you start</strong>, so the room doesn&apos;t hear it playing ahead of the other devices.</p>}
                     <label className="mt-4 flex items-start gap-2 text-left text-sm leading-6 text-slate-600">
                       <input checked={syncedPlayback} className="mt-1 accent-indigo-600" onChange={(event) => setSyncedPlayback(event.target.checked)} type="checkbox" />
                       <span>Play on this computer through audiosync<span className="block text-xs text-slate-400">Keeps this computer in sync with listeners. Chrome or Edge, browser tabs only.</span></span>
