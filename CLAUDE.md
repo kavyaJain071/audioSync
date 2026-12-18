@@ -31,7 +31,9 @@ compose.yaml             both servers in one container
 backend/server.js        signaling server
 audioSync/src/
   App.jsx                UI and connection logic for host and listener
-  sync.js                packet size, delay measurement, host delay target
+  sync.js                packet size, delay measurement, host and listener delay
+  sound.js               detects sound on the captured track
+  SpeakerPicker.jsx      output choice for entire-screen sync
   monitor.js             host's local player (loopback WebRTC connection)
   CroppedVideo.jsx       host's video view with cropping and controls
   Icon.jsx               shared SVG icon wrapper
@@ -41,7 +43,7 @@ The frontend folder has the same name as the repository root. The two npm packag
 
 ### Signaling
 
-`backend/server.js` is signaling only; audio never passes through it. Each peer has a mailbox inside an in-memory room. `POST /api/rooms/:roomId/signal` appends to it and `GET /api/rooms/:roomId/signals/:peerId` drains it. The client chains polls `POLL_INTERVAL` apart so they never overlap. Rooms vanish on restart and are deleted about an hour after creation, even if in use.
+`backend/server.js` is signaling only; audio never passes through it. Each peer has a mailbox inside an in-memory room. `POST /api/rooms/:roomId/signal` appends to it and `GET /api/rooms/:roomId/signals/:peerId` drains it. The client chains polls `POLL_INTERVAL` apart so they never overlap. The host adds `?sound=1` when its captured track has had sound; a room is deleted after 10 minutes without it (`ROOM_IDLE_MS`). `POST /api/rooms/:roomId/leave` closes the room (host) or sends `peer-left` to the host (listener). Rooms also vanish on restart.
 
 Joining puts `peer-joined` in the host's mailbox (the host is the first peer in the room). The host sends `offer`, the listener sends `answer`, and both send `candidate`. Candidates that arrive early wait in `pendingCandidatesRef`.
 
@@ -51,7 +53,7 @@ The frontend calls relative `/api` URLs, which Vite proxies to port 3001. The ba
 
 The host holds one `RTCPeerConnection` per listener, so its upload and encoding load grow with the listener count. Listeners receive audio only.
 
-**Synced playback (optional, off by default, Chrome or Edge, tabs only).** The shared tab is silenced with `suppressLocalAudioPlayback`, and its audio and video go through a loopback connection in the host page. Listeners report their delay (jitter buffer, network, playout) over a `sync` data channel. The host sets `jitterBufferTarget` on its own loopback to match the median, corrects it by what its own buffer actually reaches, and adds a manual trim. Playout delay comes from Chromium's `media-playout` statistics, falling back to `AudioContext.outputLatency`. Listeners' settings are never raised by this. The crop is display-only scaling in CSS.
+**Synced playback (optional, off by default, Chrome or Edge).** The captured audio, and video if shown, goes through a loopback connection in the host page. A shared tab is silenced with `suppressLocalAudioPlayback`. Video is shown for tabs and windows, never for the entire screen (it would capture itself). For a window or the screen, the page instead plays on a non-default speaker chosen with `setSinkId`, and stays muted until one is chosen so it is never captured again. Listeners report their delay (jitter buffer, network, playout) over a `sync` data channel. The host sets `jitterBufferTarget` on its own loopback to match the median, corrects it by what its own buffer actually reaches, and adds a manual trim. Playout delay comes from Chromium's `media-playout` statistics, falling back to `AudioContext.outputLatency`. Listeners' settings are never raised by this. A listener's own **Delay this speaker** is added on top of its natural buffer and left out of its report. The crop is display-only scaling in CSS.
 
 ### Latency
 
@@ -63,9 +65,9 @@ The host holds one `RTCPeerConnection` per listener, so its upload and encoding 
 ### Known sharp edges
 
 - `getDisplayMedia` requires `video: true`. Without synced playback the video track is stopped but stays in the stream, so use `getAudioTracks()` for listeners.
-- Without synced playback, nothing checks that an audio track was captured.
-- A connection is dropped from the map on `disconnected`, which WebRTC can recover from, and is not closed.
-- A listener leaving is not signaled to the host.
+- Only a `failed` connection is final; `disconnected` often recovers.
+- A browser names audio outputs only after microphone permission; the stream is stopped at once.
+- Hot reload in development re-runs effects, which leaves the room.
 
 ## Coding conventions
 

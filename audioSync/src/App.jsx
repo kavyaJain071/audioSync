@@ -3,12 +3,26 @@ import './App.css'
 import CroppedVideo from './CroppedVideo.jsx'
 import Icon from './Icon.jsx'
 import { createMonitor } from './monitor.js'
-import { createDelayMeter, createHostController, preferShortPackets } from './sync.js'
+import { createSoundDetector } from './sound.js'
+import SpeakerPicker from './SpeakerPicker.jsx'
+import { createHostController, createListenerDelay, preferShortPackets } from './sync.js'
 
 const POLL_INTERVAL = 200
+// What synced playback can share, and what the browser calls each one.
+const SOURCES = {
+  tab: { label: 'A browser tab', surface: 'browser', pick: 'Choose a browser tab in the picker.' },
+  window: { label: 'A window', surface: 'window', pick: 'Choose a window in the picker.' },
+  screen: { label: 'Entire screen', surface: 'monitor', pick: 'Choose "Entire screen" in the picker.' },
+}
 const SYNC_INTERVAL = 1000
 const REPORT_LIFETIME = 3000
 const TRIM_KEY = 'audiosync.trim'
+const SPEAKER_DELAY_KEY = 'audiosync.speakerDelay'
+const MAX_SPEAKER_DELAY = 500
+const MAX_REPORTED_DELAY = 5000
+const LOST_SERVER = 'Lost contact with the server. Retrying…'
+const PLAY_HINT = 'Press play on the player to start audio.'
+const CAN_DELAY = typeof RTCRtpReceiver !== 'undefined' && 'jitterBufferTarget' in RTCRtpReceiver.prototype
 const RTC_CONFIGURATION = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -51,6 +65,74 @@ function App() {
   const controllerRef = useRef(null)
   const reportsRef = useRef(new Map())
   const audioContextRef = useRef(null)
+  const [starting, setStarting] = useState(false)
+  const [joining, setJoining] = useState(false)
+  const [source, setSource] = useState('tab')
+  const [sharing, setSharing] = useState({ speakers: false, video: true })
+  const [sinkId, setSinkId] = useState('')
+  const [speakerDelay, setSpeakerDelay] = useState(() => Math.min(Math.max(Number(window.localStorage.getItem(SPEAKER_DELAY_KEY)) || 0, 0), MAX_SPEAKER_DELAY))
+  const speakerDelayRef = useRef(speakerDelay)
+  const sessionRef = useRef(null)
+  const soundRef = useRef(null)
+
+  const releaseMedia = useCallback(() => {
+    streamRef.current?.getTracks().forEach((track) => track.stop())
+    streamRef.current = null
+    soundRef.current = null
+    monitorRef.current?.close()
+    monitorRef.current = null
+    connectionsRef.current.forEach((connection) => connection.close())
+    connectionsRef.current.clear()
+    pendingCandidatesRef.current.clear()
+    reportsRef.current.clear()
+  }, [])
+
+  // Tells the server this device has left. A beacon still goes out while closing.
+  const leaveRoom = useCallback(() => {
+    const session = sessionRef.current
+    sessionRef.current = null
+    if (!session) return
+    const body = new Blob([JSON.stringify({ peerId: session.peerId })], { type: 'application/json' })
+    navigator.sendBeacon(`/api/rooms/${session.roomId}/leave`, body)
+  }, [])
+
+  const endSession = useCallback((message = '') => {
+    leaveRoom()
+    releaseMedia()
+    setMonitorStream(null)
+    setSinkId('')
+    setRoomId('')
+    setPeerId('')
+    setListenerCount(0)
+    setStatus(message ? 'error' : 'idle')
+    setError(message)
+    setWarning('')
+    setAddedDelay(0)
+  }, [leaveRoom, releaseMedia])
+
+  useEffect(() => {
+    const close = () => endSession()
+    window.addEventListener('pagehide', close)
+    return () => {
+      window.removeEventListener('pagehide', close)
+      leaveRoom()
+      releaseMedia()
+    }
+  }, [endSession, leaveRoom, releaseMedia])
+
+  const updateListeners = useCallback(() => {
+    const connected = [...connectionsRef.current.values()].filter((connection) => connection.connectionState === 'connected').length
+    setListenerCount(connected)
+    setStatus(connected ? 'live' : 'waiting')
+  }, [])
+
+  const dropListener = useCallback((remotePeerId) => {
+    connectionsRef.current.get(remotePeerId)?.close()
+    connectionsRef.current.delete(remotePeerId)
+    pendingCandidatesRef.current.delete(remotePeerId)
+    reportsRef.current.delete(remotePeerId)
+    updateListeners()
+  }, [updateListeners])
 
   const sendSignal = useCallback(async (target, type, data) => {
     await fetch(`/api/rooms/${roomId}/signal`, {
@@ -66,54 +148,56 @@ function App() {
     connection.onicecandidate = ({ candidate }) => {
       if (candidate) sendSignal(remotePeerId, 'candidate', candidate.toJSON())
     }
+    // A "disconnected" connection often recovers, so only "failed" is final.
     connection.onconnectionstatechange = () => {
-      if (connection.connectionState === 'connected') setStatus('live')
-      if (connection.connectionState === 'failed') {
-        setError('Could not connect over this network. Check that both devices are on the same Wi-Fi.')
-        setStatus('error')
-      }
-      connection.oniceconnectionstatechange = () => {
-        if (connection.iceConnectionState === 'failed') {
-          setError('The network is blocking the direct audio connection. Try regular Wi-Fi or allow Node.js through Windows Firewall.')
-          setStatus('error')
+      const state = connection.connectionState
+      if (isHost) {
+        if (state === 'failed') {
+          dropListener(remotePeerId)
+          setError('One listener could not connect. Ask them to join again on the same Wi-Fi.')
+        } else {
+          updateListeners()
         }
-      }
-      if (['failed', 'disconnected', 'closed'].includes(connection.connectionState)) {
-        connectionsRef.current.delete(remotePeerId)
-        reportsRef.current.delete(remotePeerId)
-        setListenerCount(connectionsRef.current.size)
+      } else if (state === 'connected') {
+        setStatus('live')
+      } else if (state === 'disconnected') {
+        setStatus('connecting')
+      } else if (state === 'failed') {
+        endSession('Could not connect over this network. Check that both devices are on the same Wi-Fi and that no firewall blocks them.')
       }
     }
     // With synced playback on, listeners report their delay over this channel.
     if (isHost && monitorRef.current) {
       connection.createDataChannel('sync').onmessage = ({ data }) => {
         const delay = Number(data)
-        if (Number.isFinite(delay)) reportsRef.current.set(remotePeerId, { delay, at: Date.now() })
+        if (delay >= 0 && delay <= MAX_REPORTED_DELAY) reportsRef.current.set(remotePeerId, { delay, at: Date.now() })
       }
     }
     if (!isHost) {
+      let report = null
       connection.ondatachannel = ({ channel }) => {
-        const measure = createDelayMeter(connection, audioContextRef.current)
+        report = channel
+      }
+      connection.ontrack = ({ receiver, streams }) => {
+        minimizePlayoutDelay(receiver)
+        const update = createListenerDelay(connection, audioContextRef.current)
         const timer = window.setInterval(async () => {
           if (connection.connectionState === 'closed') {
             window.clearInterval(timer)
             return
           }
-          const delay = await measure()
-          if (delay && channel.readyState === 'open') channel.send(String(delay.total))
+          const delay = await update(speakerDelayRef.current)
+          if (delay !== null && report?.readyState === 'open') report.send(String(delay))
         }, SYNC_INTERVAL)
-      }
-      connection.ontrack = ({ receiver, streams }) => {
-        minimizePlayoutDelay(receiver)
         const audio = document.querySelector('#remote-audio')
         if (audio && streams[0]) {
           audio.srcObject = streams[0]
-          audio.play().catch(() => setError('Click the player to start audio.'))
+          audio.play().catch(() => setError(PLAY_HINT))
         }
       }
     }
     return connection
-  }, [sendSignal])
+  }, [dropListener, endSession, sendSignal, updateListeners])
 
   const flushCandidates = useCallback(async (remotePeerId, connection) => {
     const candidates = pendingCandidatesRef.current.get(remotePeerId) || []
@@ -128,8 +212,9 @@ function App() {
       const offer = await connection.createOffer()
       await connection.setLocalDescription(offer)
       await sendSignal(signal.from, 'offer', connection.localDescription)
-      setListenerCount(connectionsRef.current.size)
+      setError('')
     }
+    if (signal.type === 'peer-left' && mode === 'host') dropListener(signal.from)
     if (signal.type === 'offer' && mode === 'listener') {
       const connection = createConnection(signal.from, false)
       await connection.setRemoteDescription(signal.data)
@@ -155,22 +240,38 @@ function App() {
         pendingCandidatesRef.current.set(signal.from, candidates)
       }
     }
-  }, [createConnection, flushCandidates, mode, sendSignal])
+  }, [createConnection, dropListener, flushCandidates, mode, sendSignal])
 
   const pollSignals = useCallback(async () => {
     if (!roomId || !peerId) return
+    let signals
     try {
-      const response = await fetch(`/api/rooms/${roomId}/signals/${peerId}`)
-      if (!response.ok) throw new Error('Room is no longer available.')
-      const signals = await response.json()
-      for (const signal of signals) {
-        await handleSignal(signal)
+      const sound = soundRef.current?.() ? '?sound=1' : ''
+      const response = await fetch(`/api/rooms/${roomId}/signals/${peerId}${sound}`)
+      if (sessionRef.current?.peerId !== peerId) return
+      if (response.status === 404) {
+        sessionRef.current = null
+        endSession(mode === 'host'
+          ? 'The room closed (10 minutes without sound, or the server restarted). Start sharing again.'
+          : 'The host stopped sharing, or the room closed after 10 minutes without sound.')
+        return
       }
-    } catch (pollError) {
-      setError(pollError.message)
-      setStatus('error')
+      if (!response.ok) throw new Error()
+      signals = await response.json()
+      setError((current) => (current === LOST_SERVER ? '' : current))
+    } catch {
+      // A short network drop should not end the session; the next poll retries.
+      if (sessionRef.current?.peerId === peerId) setError(LOST_SERVER)
+      return
     }
-  }, [handleSignal, peerId, roomId])
+    for (const signal of signals) {
+      try {
+        await handleSignal(signal)
+      } catch {
+        setError('A connection step failed. If there is no sound, leave the room and join again.')
+      }
+    }
+  }, [endSession, handleSignal, mode, peerId, roomId])
 
   // Chain the polls so a slow one never overlaps the next.
   useEffect(() => {
@@ -203,69 +304,92 @@ function App() {
     return () => window.clearInterval(timer)
   }, [monitorStream, trim])
 
-  const releaseMedia = useCallback(() => {
-    streamRef.current?.getTracks().forEach((track) => track.stop())
-    streamRef.current = null
-    monitorRef.current?.close()
-    monitorRef.current = null
-    connectionsRef.current.forEach((connection) => connection.close())
-    connectionsRef.current.clear()
-    pendingCandidatesRef.current.clear()
-    reportsRef.current.clear()
-  }, [])
-
-  useEffect(() => releaseMedia, [releaseMedia])
-
   const changeTrim = (value) => {
     setTrim(value)
     window.localStorage.setItem(TRIM_KEY, String(value))
   }
 
+  const changeSpeakerDelay = (value) => {
+    setSpeakerDelay(value)
+    speakerDelayRef.current = value
+    window.localStorage.setItem(SPEAKER_DELAY_KEY, String(value))
+  }
+
   const startHosting = async () => {
-    reset()
+    endSession()
+    setStarting(true)
+    // Created and resumed on the click: a suspended context would hear only silence.
+    audioContextRef.current ??= new AudioContext()
+    audioContextRef.current.resume()
     try {
       if (!navigator.mediaDevices?.getDisplayMedia) {
-        throw new Error('Tab audio capture is not supported in this browser.')
+        throw new Error('Screen capture is not available. Open this page as http://localhost:5173 in Chrome or Edge.')
       }
+      const kind = syncedPlayback ? source : null
       // Voice processing adds work to the capture path and degrades music.
       const audio = { autoGainControl: false, echoCancellation: false, noiseSuppression: false }
-      // Synced playback silences the shared tab, which this page then plays itself.
-      const stream = await navigator.mediaDevices.getDisplayMedia(syncedPlayback
-        ? { audio: { ...audio, suppressLocalAudioPlayback: true }, video: true, selfBrowserSurface: 'exclude' }
-        : { audio, video: true })
-      streamRef.current = stream
-      if (syncedPlayback) {
-        const [videoTrack] = stream.getVideoTracks()
-        const [audioTrack] = stream.getAudioTracks()
-        if (videoTrack.getSettings().displaySurface !== 'browser' || !audioTrack) {
-          throw new Error('Synced playback needs a browser tab with "Share tab audio" ticked.')
+      let options = { audio, video: true }
+      if (kind === 'tab') {
+        // The shared tab is silenced, and this page plays it instead.
+        options = { audio: { ...audio, suppressLocalAudioPlayback: true }, video: true, selfBrowserSurface: 'exclude' }
+      } else if (kind) {
+        // Windows and screens cannot be silenced; this page plays on other speakers.
+        options = {
+          audio: { ...audio, restrictOwnAudio: true },
+          video: { displaySurface: SOURCES[kind].surface },
+          systemAudio: 'include',
+          windowAudio: 'system',
         }
-        if (!audioTrack.getSettings().suppressLocalAudioPlayback) {
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia(options)
+      streamRef.current = stream
+      const [videoTrack] = stream.getVideoTracks()
+      const [audioTrack] = stream.getAudioTracks()
+      if (!audioTrack) {
+        throw new Error(kind === 'window'
+          ? 'No sound came with that window. Tick the share audio box, or share your entire screen instead.'
+          : 'No sound was shared. Start again and tick the share audio box in the picker.')
+      }
+      if (kind && videoTrack.getSettings().displaySurface !== SOURCES[kind].surface) throw new Error(SOURCES[kind].pick)
+      // "Stop sharing" in the browser's own bar ends the room.
+      audioTrack.addEventListener('ended', () => endSession())
+      soundRef.current = createSoundDetector(audioTrack, audioContextRef.current)
+      // A whole screen would include this page, repeating the picture endlessly.
+      const showVideo = kind === 'tab' || kind === 'window'
+      if (!showVideo) videoTrack.stop()
+      if (syncedPlayback) {
+        if (kind === 'tab' && !audioTrack.getSettings().suppressLocalAudioPlayback) {
           setWarning('This browser did not silence the shared tab, so you will hear it twice. Use Chrome or Edge, or mute the tab.')
         }
-        videoTrack.addEventListener('ended', reset)
-        audioContextRef.current ??= new AudioContext()
+        setSharing({ speakers: kind !== 'tab', video: showVideo })
         controllerRef.current = createHostController()
-        monitorRef.current = await createMonitor(stream, audioContextRef.current)
+        const monitor = await createMonitor(new MediaStream(showVideo ? [audioTrack, videoTrack] : [audioTrack]), audioContextRef.current)
+        if (streamRef.current !== stream) {
+          monitor.close()
+          return
+        }
+        monitorRef.current = monitor
         setMonitorStream(monitorRef.current.stream)
-      } else {
-        stream.getVideoTracks().forEach((track) => track.stop())
       }
       const response = await fetch('/api/rooms', {
         body: JSON.stringify({}),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
       })
-      if (!response.ok) throw new Error('Could not create a room.')
+      if (!response.ok) throw new Error('Could not create a room. Check that the server is running.')
       const room = await response.json()
+      sessionRef.current = room
+      if (streamRef.current !== stream) {
+        leaveRoom()
+        return
+      }
       setRoomId(room.roomId)
       setPeerId(room.peerId)
       setStatus('waiting')
     } catch (startError) {
-      releaseMedia()
-      setMonitorStream(null)
-      setError(startError.message)
-      setStatus('error')
+      endSession(startError.name === 'NotAllowedError' ? 'Sharing was cancelled.' : startError.message)
+    } finally {
+      setStarting(false)
     }
   }
 
@@ -279,20 +403,24 @@ function App() {
     }
     // Created on the click so the browser lets it run; used to read speaker delay.
     audioContextRef.current ??= new AudioContext()
+    setJoining(true)
     try {
       const response = await fetch(`/api/rooms/${normalizedCode}/join`, {
         body: JSON.stringify({}),
         headers: { 'Content-Type': 'application/json' },
         method: 'POST',
       })
-      const room = await response.json()
-      if (!response.ok) throw new Error(room.error || 'That room could not be found.')
+      const room = await response.json().catch(() => ({}))
+      if (!response.ok || !room.peerId) throw new Error(room.error || 'Could not reach the server. Check that it is running, then try again.')
+      sessionRef.current = room
       setRoomId(room.roomId)
       setPeerId(room.peerId)
       setStatus('connecting')
     } catch (joinError) {
       setError(joinError.message)
       setStatus('error')
+    } finally {
+      setJoining(false)
     }
   }
 
@@ -302,20 +430,7 @@ function App() {
     window.setTimeout(() => setCopied(false), 1800)
   }
 
-  const reset = () => {
-    releaseMedia()
-    setMonitorStream(null)
-    setRoomId('')
-    setPeerId('')
-    setListenerCount(0)
-    setStatus('idle')
-    setError('')
-    setWarning('')
-    setAddedDelay(0)
-  }
-
-  // Keep the player on screen if one listener's connection fails.
-  const isActive = ['waiting', 'connecting', 'live'].includes(status) || Boolean(monitorStream)
+  const isActive = ['waiting', 'connecting', 'live'].includes(status)
 
   return (
     <main className="min-h-screen bg-[#f6f7f9] px-5 py-6 text-slate-950 sm:px-8 sm:py-10">
@@ -342,35 +457,59 @@ function App() {
             Sound, synced locally.
           </h1>
           <p className="mt-5 max-w-lg text-base leading-7 text-slate-500">
-            Share the audio from any browser tab with people on the same Wi-Fi.
-            No upload, no account, no noticeable delay.
+            Share the sound of a tab or your whole screen with people on the same Wi-Fi.
+            No upload, no account, and very little delay.
           </p>
 
           <div className={`mt-12 w-full ${monitorStream ? 'max-w-3xl' : 'max-w-lg'} rounded-2xl border border-slate-200 bg-white p-2 shadow-[0_20px_60px_-30px_rgba(15,23,42,0.25)]`}>
             {!isActive ? (
               <>
                 <div className="flex rounded-xl bg-slate-100 p-1">
-                  <button className={`flex-1 rounded-lg px-4 py-2.5 text-sm font-medium transition ${mode === 'host' ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-500'}`} onClick={() => setMode('host')} type="button">Share a tab</button>
+                  <button className={`flex-1 rounded-lg px-4 py-2.5 text-sm font-medium transition ${mode === 'host' ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-500'}`} onClick={() => setMode('host')} type="button">Share sound</button>
                   <button className={`flex-1 rounded-lg px-4 py-2.5 text-sm font-medium transition ${mode === 'listener' ? 'bg-white text-slate-950 shadow-sm' : 'text-slate-500'}`} onClick={() => setMode('listener')} type="button">Join a room</button>
                 </div>
                 {mode === 'host' ? (
                   <div className="p-6">
-                    <p className="text-sm leading-6 text-slate-500">Choose a browser tab and tick <strong className="font-semibold text-slate-700">Share tab audio</strong> when prompted.</p>
-                    {!syncedPlayback && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-left text-xs leading-5 text-amber-700">Sharing your entire screen? Plug in wired headphones on this computer <strong className="font-semibold">before you start</strong>, so the room doesn&apos;t hear it playing ahead of the other devices.</p>}
+                    <p className="text-sm leading-6 text-slate-500">Choose a tab or your screen, and tick the <strong className="font-semibold text-slate-700">share audio</strong> box when prompted.</p>
+                    {!syncedPlayback && <p className="mt-3 rounded-lg bg-amber-50 px-3 py-2 text-left text-xs leading-5 text-amber-700">Sharing your entire screen? This computer plays slightly ahead of the other devices. To close that gap, tick the box below and choose Entire screen.</p>}
                     <label className="mt-4 flex items-start gap-2 text-left text-sm leading-6 text-slate-600">
                       <input checked={syncedPlayback} className="mt-1 accent-indigo-600" onChange={(event) => setSyncedPlayback(event.target.checked)} type="checkbox" />
-                      <span>Play on this computer through audiosync<span className="block text-xs text-slate-400">Keeps this computer in sync with listeners. Chrome or Edge, browser tabs only.</span></span>
+                      <span>Play on this computer through audiosync<span className="block text-xs text-slate-400">Keeps this computer in sync with listeners. Chrome or Edge.</span></span>
                     </label>
-                    <button className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 active:scale-[.99]" onClick={startHosting} type="button">
-                      <SpeakerIcon /> Start sharing
+                    {syncedPlayback && (
+                      <div className="mt-3 text-left text-sm text-slate-600">
+                        <div className="flex gap-4">
+                          {Object.entries(SOURCES).map(([value, { label }]) => (
+                            <label className="flex items-center gap-2" key={value}>
+                              <input checked={source === value} className="accent-indigo-600" name="source" onChange={() => setSource(value)} type="radio" />
+                              {label}
+                            </label>
+                          ))}
+                        </div>
+                        {source !== 'tab' && (
+                          <div className="mt-3 rounded-lg bg-indigo-50 px-3 py-3 text-xs leading-5 text-indigo-900">
+                            <p className="font-semibold">Set up your sound first</p>
+                            <ol className="mt-1 list-decimal space-y-1 pl-4">
+                              <li>Connect headphones and make them the Windows default output (Settings → System → Sound). You do not need to wear them, so Bluetooth is fine. Do not mute them.</li>
+                              <li>In Volume mixer, leave every app on <strong>Default</strong>, including this browser.</li>
+                              <li>Click Start sharing, pick the {source === 'window' ? <strong>window</strong> : <strong>Entire screen</strong>} and tick <strong>share audio</strong>.</li>
+                              <li>Then, on this page, press <strong>Show my speakers</strong> and pick the ones the room should hear.</li>
+                            </ol>
+                            <p className="mt-2">{source === 'window' ? 'Keep that window open and not minimised.' : 'The screen is not shown here, because the picture would repeat itself.'}</p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <button className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 active:scale-[.99] disabled:opacity-60" disabled={starting} onClick={startHosting} type="button">
+                      <SpeakerIcon /> {starting ? 'Starting…' : 'Start sharing'}
                     </button>
                   </div>
                 ) : (
                   <form className="p-6" onSubmit={joinRoom}>
                     <label className="block text-left text-xs font-semibold uppercase tracking-[0.12em] text-slate-400" htmlFor="room-code">Room code</label>
-                    <input autoComplete="off" className="mt-2 w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center font-mono text-lg uppercase tracking-[0.35em] outline-none transition placeholder:tracking-normal placeholder:text-slate-300 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50" id="room-code" maxLength={6} onChange={(event) => setRoomCode(event.target.value)} placeholder="ABC123" value={roomCode} />
-                    <button className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 active:scale-[.99]" type="submit">
-                      <LinkIcon /> Join room
+                    <input autoComplete="off" className="mt-2 w-full rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-center font-mono text-lg uppercase tracking-[0.35em] outline-none transition placeholder:tracking-normal placeholder:text-slate-300 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-50" id="room-code" maxLength={6} onChange={(event) => setRoomCode(event.target.value.replace(/[^a-z0-9]/gi, ''))} placeholder="ABC234" value={roomCode} />
+                    <button className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 active:scale-[.99] disabled:opacity-60" disabled={joining} type="submit">
+                      <LinkIcon /> {joining ? 'Joining…' : 'Join room'}
                     </button>
                   </form>
                 )}
@@ -382,7 +521,7 @@ function App() {
                     <p className="text-xs font-semibold uppercase tracking-[0.12em] text-slate-400">{mode === 'host' ? 'Your room code' : 'Connected to room'}</p>
                     <p className="mt-2 font-mono text-4xl font-semibold tracking-[0.2em] text-slate-950">{roomId}</p>
                   </div>
-                  <button className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50" onClick={copyCode} type="button">{copied ? 'Copied' : 'Copy code'}</button>
+                  {navigator.clipboard && <button className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50" onClick={copyCode} type="button">{copied ? 'Copied' : 'Copy code'}</button>}
                 </div>
                 <div className="mt-7 flex items-center justify-between border-t border-slate-100 pt-5 text-sm">
                   <span className="flex items-center gap-2 text-slate-500"><span className={`h-2 w-2 rounded-full ${status === 'live' ? 'bg-emerald-500' : 'animate-pulse bg-amber-400'}`} />{status === 'live' ? 'Audio is live' : mode === 'host' ? 'Waiting for listeners' : 'Connecting to host'}</span>
@@ -390,17 +529,25 @@ function App() {
                 </div>
                 {monitorStream && (
                   <div className="mt-5">
-                    <CroppedVideo stream={monitorStream} />
+                    <CroppedVideo needsSpeaker={sharing.speakers} showVideo={sharing.video} sinkId={sinkId} stream={monitorStream} />
+                    {sharing.speakers && <SpeakerPicker onChange={setSinkId} value={sinkId} />}
                     <label className="mt-4 block text-left text-xs text-slate-500">
                       Fine-tune my delay: {trim > 0 ? '+' : ''}{trim} ms (added now: {addedDelay} ms)
                       <input className="mt-1 w-full accent-indigo-600" max="500" min="-200" onChange={(event) => changeTrim(Number(event.target.value))} step="5" type="range" value={trim} />
                     </label>
-                    <p className="mt-1 text-left text-xs text-slate-400">Play and pause in the shared tab, and keep that tab open.</p>
+                    <p className="mt-1 text-left text-xs text-slate-400">{sharing.speakers ? 'Play and pause in your apps as usual.' : 'Play and pause in the shared tab, and keep that tab open.'}</p>
                     {warning && <p className="mt-2 text-left text-xs text-amber-600">{warning}</p>}
                   </div>
                 )}
-                {mode === 'listener' && <audio className="mt-5 w-full" controls id="remote-audio" />}
-                <button className="mt-6 text-xs font-medium text-slate-400 underline decoration-slate-300 underline-offset-4 hover:text-slate-600" onClick={reset} type="button">Leave room</button>
+                {mode === 'listener' && <audio className="mt-5 w-full" controls id="remote-audio" onPlay={() => setError((current) => (current === PLAY_HINT ? '' : current))} />}
+                {mode === 'listener' && (CAN_DELAY ? (
+                  <label className="mt-4 block text-left text-xs text-slate-500">
+                    Delay this speaker: {speakerDelay} ms (about 3 ms for each metre)
+                    <input className="mt-1 w-full accent-indigo-600" max={MAX_SPEAKER_DELAY} min="0" onChange={(event) => changeSpeakerDelay(Number(event.target.value))} step="5" type="range" value={speakerDelay} />
+                    <span className="text-slate-400">Raise it on the speaker nearest to you until it matches the farther one.</span>
+                  </label>
+                ) : <p className="mt-4 text-left text-xs text-slate-400">This browser cannot add delay to a speaker.</p>)}
+                <button className="mt-6 text-xs font-medium text-slate-400 underline decoration-slate-300 underline-offset-4 hover:text-slate-600" onClick={() => endSession()} type="button">Leave room</button>
               </div>
             )}
             {error && <p className="border-t border-red-100 bg-red-50 px-5 py-3 text-left text-xs leading-5 text-red-600">{error}</p>}

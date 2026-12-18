@@ -15,7 +15,8 @@ function toArea(start, end) {
 // Plays a stream and can show just one area of it. Cropping only changes what is
 // displayed, so it adds no delay. The browser's own video controls would be
 // cropped away, hence the buttons below the picture.
-function CroppedVideo({ stream }) {
+// With `needsSpeaker`, nothing is heard until `sinkId` names a chosen speaker.
+function CroppedVideo({ needsSpeaker = false, showVideo = true, sinkId = '', stream }) {
   const frameRef = useRef(null)
   const videoRef = useRef(null)
   const [size, setSize] = useState({ width: 16, height: 9 })
@@ -27,6 +28,8 @@ function CroppedVideo({ stream }) {
   const [blocked, setBlocked] = useState(false)
   const [fullscreen, setFullscreen] = useState(false)
   const [idle, setIdle] = useState(false)
+  const [activeSink, setActiveSink] = useState('')
+  const locked = needsSpeaker && (!sinkId || activeSink !== sinkId)
   const barRef = useRef(null)
   const idleTimerRef = useRef(null)
 
@@ -40,6 +43,18 @@ function CroppedVideo({ stream }) {
       if (bar && !bar.matches(':hover') && !bar.querySelector(':focus-visible')) setIdle(true)
     }, HIDE_CONTROLS_AFTER)
   }, [])
+
+  // Runs before playback starts, so a locked player is never briefly audible.
+  useEffect(() => {
+    videoRef.current.muted = locked || muted
+  }, [locked, muted])
+
+  useEffect(() => {
+    if (!sinkId) return undefined
+    videoRef.current.setSinkId(sinkId).then(() => setActiveSink(sinkId)).catch(() => setActiveSink(''))
+    // Forget it on change, so a reconnected speaker is confirmed again.
+    return () => setActiveSink('')
+  }, [sinkId])
 
   useEffect(() => {
     const video = videoRef.current
@@ -116,16 +131,16 @@ function CroppedVideo({ stream }) {
   const selection = drag && toArea(drag.start, drag.end)
   const percent = (value) => `${value * 100}%`
   const hidden = fullscreen && idle && !selecting
-  const silent = muted || volume === 0
+  const silent = locked || muted || volume === 0
   const cropLabel = crop ? 'Show full video' : selecting ? 'Cancel crop' : 'Crop'
 
   return (
     <div className={`flex ${fullscreen ? `h-full items-center justify-center bg-black ${hidden ? 'cursor-none' : ''}` : 'flex-col gap-3'}`} onKeyDown={wake} onPointerDown={wake} onPointerMove={wake} ref={frameRef}>
-      <div className={`relative mx-auto shrink-0 overflow-hidden bg-black ${fullscreen ? '' : 'rounded-lg'}`} style={{ aspectRatio: aspect, width: `min(100%, calc(${fullscreen ? '100vh' : '70vh'} * ${aspect}))` }}>
+      <div className={`relative mx-auto shrink-0 overflow-hidden bg-black ${fullscreen ? '' : 'rounded-lg'} ${showVideo ? '' : 'hidden'}`} style={{ aspectRatio: aspect, width: `min(100%, calc(${fullscreen ? '100vh' : '70vh'} * ${aspect}))` }}>
         <video
           autoPlay
           className="absolute"
-          muted={muted}
+          muted={locked || muted}
           onLoadedMetadata={updateSize}
           onPlay={() => setBlocked(false)}
           onResize={updateSize}
@@ -143,15 +158,19 @@ function CroppedVideo({ stream }) {
       {/* Floats over the picture in full screen; sits below it otherwise. */}
       <div className={`flex items-center gap-1 rounded-full bg-slate-900/85 p-1.5 shadow-lg backdrop-blur transition-opacity duration-300 ${fullscreen ? 'absolute bottom-6 left-1/2 -translate-x-1/2' : 'mx-auto'} ${hidden ? 'pointer-events-none opacity-0' : 'opacity-100'}`} ref={barRef}>
         {blocked && <button className={BUTTON} onClick={() => videoRef.current.play()} type="button"><Icon><path d="M7 5l12 7-12 7V5Z" /></Icon>Play</button>}
-        <button aria-label={silent ? 'Unmute' : 'Mute'} className={BUTTON} onClick={toggleMute} title={silent ? 'Unmute' : 'Mute'} type="button">
+        <button aria-label={silent ? 'Unmute' : 'Mute'} className={BUTTON} disabled={locked} onClick={toggleMute} title={silent ? 'Unmute' : 'Mute'} type="button">
           <Icon><path d="M11 5 6 9H3v6h3l5 4V5Z" />{silent ? <path d="m16 9 6 6M22 9l-6 6" /> : <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13" />}</Icon>
         </button>
-        <input aria-label="Volume" className="h-1 w-24 cursor-pointer accent-indigo-400" max="1" min="0" onChange={changeVolume} step="0.05" type="range" value={muted ? 0 : volume} />
-        <span aria-hidden="true" className="mx-1.5 h-5 w-px bg-white/20" />
-        <button className={BUTTON} onClick={toggleCrop} type="button"><Icon><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" /></Icon>{cropLabel}</button>
-        <button aria-label={fullscreen ? 'Exit full screen' : 'Full screen'} className={BUTTON} onClick={() => (fullscreen ? document.exitFullscreen() : frameRef.current.requestFullscreen())} title={fullscreen ? 'Exit full screen' : 'Full screen'} type="button">
-          <Icon><path d={fullscreen ? 'M9 3v6H3M21 9h-6V3M15 21v-6h6M3 15h6v6' : 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6'} /></Icon>
-        </button>
+        <input aria-label="Volume" className="h-1 w-24 cursor-pointer accent-indigo-400" max="1" min="0" onChange={changeVolume} step="0.05" type="range" value={muted || locked ? 0 : volume} />
+        {showVideo && (
+          <>
+            <span aria-hidden="true" className="mx-1.5 h-5 w-px bg-white/20" />
+            <button className={BUTTON} onClick={toggleCrop} type="button"><Icon><path d="M6 2v14a2 2 0 0 0 2 2h14M2 6h14a2 2 0 0 1 2 2v14" /></Icon>{cropLabel}</button>
+            <button aria-label={fullscreen ? 'Exit full screen' : 'Full screen'} className={BUTTON} onClick={() => (fullscreen ? document.exitFullscreen() : frameRef.current.requestFullscreen())} title={fullscreen ? 'Exit full screen' : 'Full screen'} type="button">
+              <Icon><path d={fullscreen ? 'M9 3v6H3M21 9h-6V3M15 21v-6h6M3 15h6v6' : 'M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6'} /></Icon>
+            </button>
+          </>
+        )}
       </div>
     </div>
   )

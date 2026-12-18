@@ -92,3 +92,30 @@ export function createHostController() {
     return target
   }
 }
+
+// Adds a listener's chosen delay on top of what the network needs, for speakers
+// at different distances. The returned report leaves that extra out, so the host
+// does not follow it. Call once per sample.
+export function createListenerDelay(connection, audioContext) {
+  const measure = createDelayMeter(connection, audioContext)
+  let natural = null // buffer in ms with nothing added
+  let applied = 0
+  let settled = 0
+  let report = null
+  return async (extra) => {
+    const delay = await measure()
+    settled += 1
+    if (delay && applied === 0 && settled >= SETTLE_SAMPLES) natural = delay.buffered
+    const wanted = natural === null ? 0 : extra
+    if (wanted !== applied) {
+      applied = wanted
+      settled = 0
+      connection.getReceivers().forEach((receiver) => {
+        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = wanted ? Math.round(natural + wanted) : 0
+      })
+    }
+    // While the buffer is still moving, repeat the last steady value.
+    if (delay && (report === null || settled >= SETTLE_SAMPLES)) report = applied ? natural + delay.path : delay.total
+    return report
+  }
+}

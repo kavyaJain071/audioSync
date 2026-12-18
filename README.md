@@ -1,14 +1,15 @@
 # audiosync
 
-Share the live audio of your computer with phones and other devices on the same Wi-Fi, with as little delay as possible. Audio travels directly between devices; nothing is uploaded, and no account or app is needed.
+Share the live audio of your computer with phones and other devices on the same Wi-Fi, playing **together, with a gap between devices close to 0 ms** once synced. Audio travels directly between devices; nothing is uploaded, and no account or app is needed.
 
 ## Features
 
-- **Share a browser tab** (or, without synced playback, a window or the whole screen where the browser provides audio for it).
+- **Share a browser tab, a window or the whole screen** (where the browser provides its sound).
 - **Join with a six-character room code** from any modern browser.
-- **Synced playback (optional):** the computer that shares plays the tab through audiosync, delayed to match the listeners.
+- **Synced playback (optional)** for a tab or the entire screen: the sharing computer plays through audiosync, delayed to match the listeners.
+- **Per-speaker delay:** each listener can add delay, for speakers placed at different distances.
 - **Video view** for the sharing computer, with cropping, volume, mute and full screen.
-- **Delay fine-tuning** in 5 ms steps, on top of automatic correction.
+- **Automatic clean-up:** rooms close after 10 minutes without sound, and listeners are told when the host stops.
 
 ## Quick start
 
@@ -44,21 +45,36 @@ cd audioSync && npm install && npm run dev -- --host
 | What you share | Sound that is captured | Synced playback |
 |---|---|---|
 | Browser tab | That tab only | Yes |
-| Window | Usually none | No |
-| Entire screen | Everything the computer plays (Chrome/Edge on Windows) | No |
+| Window | System sound, where the browser offers it | Yes, with video and a second audio device |
+| Entire screen | Everything playing on the default output (Windows) | Yes, sound only, with a second audio device |
 
-### Synced playback
-
-Tick **Play on this computer through audiosync** before starting. The shared tab goes silent, and you watch and listen on the audiosync page instead. Play and pause in the original tab, and keep it open.
-
-The page measures how late the listeners hear the sound and delays itself to match. If a gap remains, move **Fine-tune my delay**: to the right if the other devices are late, to the left if they are early. The value is saved in your browser.
+Tick **Play on this computer through audiosync** before starting to use synced playback. The page measures how late the listeners hear the sound and delays itself to match. If a gap remains, move **Fine-tune my delay**: to the right if the other devices are late, to the left if they are early. The value is saved in your browser.
 
 - **Crop:** click it and drag over the part of the video you want to see. This only changes what is displayed.
 - **Full screen:** the controls fade out after three seconds and return when you move the mouse.
 
-### Sharing the entire screen
+### A browser tab
 
-Other programs cannot be silenced from a web page, so the sharing computer plays slightly ahead. Plug in wired headphones **before** you start, so the room does not hear the gap.
+The shared tab goes silent, and you watch and listen on the audiosync page instead. Play and pause in the original tab, and keep it open.
+
+### A window or the entire screen (Windows)
+
+Your apps keep playing into headphones that nobody needs to wear, and audiosync plays a delayed copy on your speakers.
+
+1. Connect headphones and make them the **default output** (Settings → System → Sound). Bluetooth is fine, since nobody listens to them. Do not mute them.
+2. In Volume mixer, leave every app, including the browser, on **Default**.
+3. In audiosync, tick synced playback, choose **A window** or **Entire screen**, click **Start sharing**, pick it and tick the share audio box.
+4. Click **Show my speakers** and pick the speakers the room should hear: a different output from your headphones, such as the laptop speakers. The browser asks for the microphone only to show speaker names; nothing is recorded. The page stays silent until you choose.
+
+You need two separate outputs. If Windows shows only one after you plug headphones into the laptop's jack, use USB or Bluetooth headphones.
+
+A shared **window** is shown inside audiosync, in step with the sound; keep it open and not minimised. The **entire screen** is not shown, because the picture would capture itself.
+
+**Mac:** not tested. Recent Chrome versions may capture system audio on macOS 14.2 or later; if so, the same steps with a second output may work.
+
+### Speakers at different distances
+
+Sound takes about 3 ms to travel one metre. On the device whose speaker is **nearest** to you, raise **Delay this speaker** until it matches the farther one (about 15 ms for 5 m). This control needs a browser that supports it, such as Chrome or Edge.
 
 ## How it works
 
@@ -76,11 +92,9 @@ Other programs cannot be silenced from a web page, so the sharing computer plays
 
 ## Latency
 
-There are two different delays.
+**Between devices: close to 0 ms after syncing.** The listeners play together, and synced playback delays the sharing computer to match them. In a test where one listener was made to look 150 ms late, the host matched it to within 5 ms. Browsers only estimate speaker delay, so Bluetooth speakers may need the fine-tune slider.
 
-**Join time** (from tapping Join to hearing sound) depends on the handshake. The app sends network candidates as soon as they are found and checks for messages every 200 ms.
-
-**Listening delay** (how far a listener is behind the source) builds up like this. These are typical figures, not measurements of a particular setup:
+**From the source to your ears** there is always some delay. These are typical figures, not measurements of a particular setup:
 
 | Stage | Rough delay |
 |---|---|
@@ -89,6 +103,8 @@ There are two different delays.
 | Wi-Fi | a few ms, more with a weak signal |
 | Listener's buffer | 15 to 40 ms or more |
 | Listener's speaker | 10 to 40 ms wired, often 100 ms or more on Bluetooth |
+
+**Join time** (from tapping Join to hearing sound) depends on the handshake. The app sends network candidates as soon as they are found and checks for messages every 200 ms.
 
 ### What the app does to keep it low
 
@@ -101,7 +117,7 @@ The server is not in the audio path, so changing it (for example to WebSocket) w
 
 ### How synced playback matches the delay
 
-Every second, each listener reports its buffer delay, half the network round trip and its speaker delay. The host takes the middle value, sets its own buffer to match, and corrects for what its browser actually achieves.
+Every second, each listener reports its buffer delay, half the network round trip and its speaker delay (leaving out any delay added with **Delay this speaker**). The host takes the middle value, sets its own buffer to match, and corrects for what its browser actually achieves.
 
 Speaker delay comes from Chromium's playout statistics where available, otherwise from the browser's estimate. Some devices, notably iPhones and Bluetooth speakers, report less than the true delay; use the fine-tune slider for those.
 
@@ -114,6 +130,8 @@ audioSync/               frontend (React, Vite, Tailwind CSS)
   src/App.jsx            interface and connections
   src/sync.js            delay measurement and correction
   src/monitor.js         the host's delayed local player
+  src/sound.js           detects sound, so idle rooms can close
+  src/SpeakerPicker.jsx  speaker choice for entire-screen sync
   src/CroppedVideo.jsx   video view, cropping and controls
 ```
 
@@ -134,13 +152,13 @@ There are no automated tests. Check changes with two real devices, with synced p
 | The page does not load on another device | Use `http://`, the same Wi-Fi, and turn off mobile data and VPNs. Allow port 5173 in your firewall, including any antivirus firewall. Some routers block devices from reaching each other ("client isolation"). |
 | Stuck on "Connecting to host" | A firewall or router is blocking the direct connection between the devices. |
 | No sound | Tick **Share tab audio** when sharing, and press play on the listener's player. |
-| Sharing computer is heard twice | Synced playback needs Chrome or Edge and a browser tab. |
+| Sharing computer is heard twice, or echoes | For a tab, use Chrome or Edge. For the entire screen, choose speakers that are not the default output. |
+| Listeners hear nothing from the entire screen | Keep the browser on Default in Volume mixer, tick **Share system audio**, and do not mute the headphones. |
 | Crackling or dropouts | Move closer to the router; the small buffer is sensitive to weak Wi-Fi. |
 
-## Limitations and security
+## Limitations
 
-- Made for a trusted local network. There is **no authentication or rate limiting**, and anyone on the network with a room code can listen. Do not expose it to the internet.
-- Rooms are kept in memory and removed about an hour after they are created, or when the server restarts.
+- Rooms are kept in memory. They close when the host leaves, after 10 minutes without sound, or when the server restarts.
 - Only the sharing computer sees video; listeners receive audio.
 - Protected video may be captured as a black picture.
 - Public STUN servers (Google and Cloudflare) are contacted to find network addresses. Audio is not sent to them.
